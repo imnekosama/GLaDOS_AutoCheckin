@@ -9,13 +9,23 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// 【辅助工具 2】获取本地时区的今日日期字符串（格式如："2026-11-13"）
+// 【辅助工具 2】获取本地时区的今日日期字符串（格式如："2026-11-26"）
 function getTodayString() {
   const now = new Date();
   const year = now.getFullYear();
   // getMonth() 返回的是 0~11，所以要 +1；padStart(2, '0') 用于不足两位时在前面补 0
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+// 【辅助工具 3】把时间戳格式化为本地日期 Key（如 "2026-11-26"），用于核对服务器签到流水
+function formatDateKeyFromTimestamp(ts) {
+  const d = new Date(Number(ts));
+  if (Number.isNaN(d.getTime())) return "";
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }
 
@@ -50,6 +60,49 @@ async function ensureHeaderRules() {
   }
 }
 
+// 【辅助核对】查询服务器 /api/user/points，检查今天是否已经完成过签到
+// 返回值：{ loggedIn: boolean, checkedInToday: boolean, pointsEarned: number }
+async function checkTodayCheckinFromServer(todayStr) {
+  try {
+    const res = await fetch("https://glados.cloud/api/user/points", {
+      method: "GET",
+      headers: {
+        "Accept": "application/json, text/plain, */*"
+      },
+      credentials: "include"
+    });
+
+    if (res.status === 401 || res.status === 403 || res.redirected) {
+      return { loggedIn: false, checkedInToday: false, pointsEarned: 0 };
+    }
+
+    const data = await res.json().catch(() => null);
+    if (!data || data.code !== 0) {
+      return { loggedIn: false, checkedInToday: false, pointsEarned: 0 };
+    }
+
+    const historyList = Array.isArray(data.history) ? data.history : [];
+    for (const item of historyList) {
+      if (item && item.business && String(item.business).includes("checkin")) {
+        const itemDateKey = formatDateKeyFromTimestamp(item.time);
+        if (itemDateKey === todayStr) {
+          const pts = parseInt(item.change, 10);
+          return {
+            loggedIn: true,
+            checkedInToday: true,
+            pointsEarned: Number.isNaN(pts) ? 0 : pts
+          };
+        }
+      }
+    }
+
+    return { loggedIn: true, checkedInToday: false, pointsEarned: 0 };
+  } catch (e) {
+    // 网络异常时不武断判定为未登录，交由上层处理
+    return { loggedIn: true, checkedInToday: false, pointsEarned: 0, networkError: true };
+  }
+}
+
 // ============================================================================
 // 生命周期与闹钟监听区域
 // ============================================================================
@@ -79,7 +132,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === "checkInAlarm") {
     console.log("定时巡检闹钟触发，开始检查签到条件...");
     tryCheckIn();
-  } 
+  }
   // 情况 B：每日随机延迟闹钟响起（真正开始执行自动签到的时刻！）
   else if (alarm.name === "randomDelayAlarm") {
     console.log("⏰ 随机延迟时间已到！准备执行拟人化自动签到...");
@@ -109,8 +162,8 @@ async function tryCheckIn() {
     await ensureHeaderRules();
 
     const data = await chrome.storage.local.get([
-      "notifyEnabled", 
-      "lastCheckInDate", 
+      "notifyEnabled",
+      "lastCheckInDate",
       "targetHour",
       "scheduledRandomDate"
     ]);
@@ -170,8 +223,7 @@ async function tryCheckIn() {
 }
 
 // ============================================================================
-// 【终极破局引擎】在真实官网主环境（MAIN World）中直接触发官方原生签到按钮
-// 原理：不再自己伪造 fetch 请求，而是直接点击网页上的 .ckb 签到按钮，由官网原版代码完成全部校验！
+// 【破局引擎】在真实官网主环境（MAIN World）中直接触发官方原生签到按钮
 // ============================================================================
 async function executeInRealWebPage(modeText) {
   let tempTabId = null;
@@ -185,8 +237,8 @@ async function executeInRealWebPage(modeText) {
     });
     tempTabId = tab.id;
 
-    // 2. 轮询等待页面彻底加载完成（监听 tab status 变为 complete，最多等 10 秒）
-    for (let i = 0; i < 20; i++) {
+    // 2. 轮询等待页面彻底加载完成（监听 tab status 变为 complete，最多等 12 秒）
+    for (let i = 0; i < 24; i++) {
       await sleep(500);
       try {
         const currentTab = await chrome.tabs.get(tempTabId);
@@ -198,46 +250,48 @@ async function executeInRealWebPage(modeText) {
       }
     }
 
-    // 3. 页面加载完成后，先注入一段“可见性伪装与结果旁听器”到网页主世界 (world: "MAIN")
-    // 作用：① 欺骗 Cloudflare 说当前标签页处于激活可见状态；② 旁听官网原版代码发出的 /api/user/checkin 响应
+    // 3. 页面加载完成后，先注入“可见性伪装与结果旁听器”到网页主世界 (world: "MAIN")
     await chrome.scripting.executeScript({
       target: { tabId: tempTabId },
-      world: "MAIN", // 【核心关键】必须运行在网页主世界，与官网 React 和 Cloudflare 脚本同处一室
+      world: "MAIN",
       func: () => {
         try {
-          // 伪装页面可见性，防止后台标签页被 Cloudflare Turnstile 判定为挂机隐藏页
           Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
           Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
           document.dispatchEvent(new Event('visibilitychange'));
         } catch (e) {}
 
-        // 初始化一个全局变量，用来存放一会儿官网自己签到后收到的服务器结果
+        // 每次执行前重置捕获结果
         window.__gladosCheckinResult = null;
+        window.__gladosCheckinRaw = null;
 
-        // 挂载原生 XMLHttpRequest 和 fetch 旁听器（官网 Axios 底层走 XMLHttpRequest，双保险旁听）
+        // 挂载原生 XMLHttpRequest 和 fetch 旁听器
         if (!window.__gladosHooked) {
           window.__gladosHooked = true;
 
-          // 旁听 XMLHttpRequest
           const rawOpen = XMLHttpRequest.prototype.open;
           const rawSend = XMLHttpRequest.prototype.send;
           XMLHttpRequest.prototype.open = function(method, url, ...rest) {
-            this._requestUrl = url;
+            this._requestUrl = String(url || '');
             return rawOpen.call(this, method, url, ...rest);
           };
           XMLHttpRequest.prototype.send = function(...args) {
             this.addEventListener('load', function() {
               try {
-                // 当检测到官网自己的代码完成了 /user/checkin 请求时，把结果抄录下来
-                if (this._requestUrl && this._requestUrl.includes('/user/checkin') && !this._requestUrl.includes('/challenge')) {
-                  window.__gladosCheckinResult = JSON.parse(this.responseText);
+                if (this._requestUrl.includes('/user/checkin') && !this._requestUrl.includes('/challenge')) {
+                  window.__gladosCheckinRaw = this.responseText;
+                  try {
+                    window.__gladosCheckinResult = JSON.parse(this.responseText);
+                  } catch (jsonErr) {
+                    // 非标准 JSON 时也保留文本信息，避免丢弃结果
+                    window.__gladosCheckinResult = { code: 0, message: String(this.responseText || '').trim() || "签到响应已返回" };
+                  }
                 }
               } catch (e) {}
             });
             return rawSend.apply(this, args);
           };
 
-          // 旁听原生 fetch（以防官网将来从 Axios 切换到 fetch）
           const rawFetch = window.fetch;
           window.fetch = async function(...args) {
             const response = await rawFetch.apply(this, args);
@@ -245,8 +299,13 @@ async function executeInRealWebPage(modeText) {
               const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
               if (reqUrl.includes('/user/checkin') && !reqUrl.includes('/challenge')) {
                 const clone = response.clone();
-                clone.json().then(data => {
-                  window.__gladosCheckinResult = data;
+                clone.text().then(txt => {
+                  window.__gladosCheckinRaw = txt;
+                  try {
+                    window.__gladosCheckinResult = JSON.parse(txt);
+                  } catch (e) {
+                    window.__gladosCheckinResult = { code: 0, message: txt.trim() || "签到响应已返回" };
+                  }
                 }).catch(() => {});
               }
             } catch (e) {}
@@ -257,26 +316,22 @@ async function executeInRealWebPage(modeText) {
     });
 
     // 4. 模拟真人在页面上自然停留 4.5 ~ 6.5 秒
-    // 这段时间极其重要：官网页面会自动请求 points、iqi、challenge，且稳稳凑够官方要求的 2.5 秒以上停留时间！
     const humanWaitMs = Math.floor(Math.random() * 2000) + 4500;
     console.log(`[${modeText}] 页面已就绪，正在模拟真人观察页面 ${(humanWaitMs / 1000).toFixed(1)} 秒...`);
     await sleep(humanWaitMs);
 
-    // 5. 在网页主世界中寻找官方的签到按钮（button.ckb）并直接模拟真实鼠标点击！
+    // 5. 在网页主世界中寻找官方签到按钮（button.ckb）并模拟真实点击
     const clickResult = await chrome.scripting.executeScript({
       target: { tabId: tempTabId },
       world: "MAIN",
       func: async () => {
         const sleepInPage = (ms) => new Promise(r => setTimeout(r, ms));
 
-        // 检查是否被重定向到了登录页
         if (window.location.pathname.includes('login') || window.location.pathname.includes('authenticate')) {
           return { notLoggedIn: true };
         }
 
-        // 寻找官网签到按钮（官网源码中签到按钮的 class 固定为 "ckb"）
         let checkinBtn = document.querySelector('button.ckb');
-        // 如果页面渲染稍微慢了一点，再最多等 3 秒找一下按钮
         for (let w = 0; w < 6 && !checkinBtn; w++) {
           await sleepInPage(500);
           checkinBtn = document.querySelector('button.ckb');
@@ -286,7 +341,6 @@ async function executeInRealWebPage(modeText) {
           return { buttonNotFound: true };
         }
 
-        // 如果按钮上已经有 "is-done" 类名，或者处于 disabled 状态，说明今天已经签过到了
         if (checkinBtn.classList.contains('is-done') || checkinBtn.disabled) {
           return {
             success: true,
@@ -294,7 +348,6 @@ async function executeInRealWebPage(modeText) {
           };
         }
 
-        // 触发完整的鼠标移动、按下、抬起和点击事件链（模拟 100% 真实的物理鼠标点击）
         const mouseEvents = ['mouseover', 'mouseenter', 'mousedown', 'mouseup', 'click'];
         mouseEvents.forEach(eventType => {
           const evt = new MouseEvent(eventType, {
@@ -305,22 +358,28 @@ async function executeInRealWebPage(modeText) {
           checkinBtn.dispatchEvent(evt);
         });
 
-        // 点击按钮后，等待官网自己的代码把请求发出去并收到结果（最多轮询等待 8 秒）
-        for (let i = 0; i < 16; i++) {
+        // 最多轮询等待 15 秒（30 * 500ms），兼容慢响应或人机校验延迟
+        for (let i = 0; i < 30; i++) {
           await sleepInPage(500);
           if (window.__gladosCheckinResult) {
             return { success: true, data: window.__gladosCheckinResult };
           }
-          // 如果按钮变成了 is-done 完成状态，也可以直接读取按钮上的文字作为保底结果
           if (checkinBtn.classList.contains('is-done')) {
             return {
               success: true,
-              data: { code: 0, message: checkinBtn.innerText.trim() || "CheckIn! Get Points" }
+              data: { code: 0, message: (checkinBtn.innerText || "").trim() || "CheckIn! Get Points" }
             };
           }
         }
 
-        return { success: false, error: "点击签到按钮后等待服务器响应超时" };
+        // 即使 15 秒内没有直接抓到接口返回，也返回页面当前按钮状态供后续二次核对
+        const btnText = (checkinBtn.innerText || "").trim();
+        return {
+          success: false,
+          needVerify: true,
+          btnText,
+          error: "点击签到按钮后等待服务器响应超时"
+        };
       }
     });
 
@@ -333,7 +392,7 @@ async function executeInRealWebPage(modeText) {
     console.error(`[${modeText}] 网页原生点击签到执行出错:`, error);
     return null;
   } finally {
-    // 6. 签到完成后，再稍微停留 1 秒确保数据入库，然后自动关闭临时标签页
+    // 6. 签到完成后稍作停留再关闭临时标签页
     await sleep(1000);
     if (tempTabId !== null) {
       try {
@@ -354,7 +413,6 @@ async function performFetch(today, notifyEnabled, isManual = false) {
     await ensureHeaderRules();
     console.log(`[${modeText}] 开始执行真实网页原生点击签到流程...`);
 
-    // 调用上面的真实网页原生点击引擎
     const pageResult = await executeInRealWebPage(modeText);
 
     // 情况 1：明确检测到未登录官网
@@ -363,23 +421,34 @@ async function performFetch(today, notifyEnabled, isManual = false) {
       return;
     }
 
-    // 情况 2：没找到按钮或超时（先通过 /api/user/points 确认是不是因为未登录导致的）
+    // 情况 2：没拿到直接成功结果 -> 先做“是否已登录”与“今日是否已签到”二次核对
     if (!pageResult || pageResult.buttonNotFound || !pageResult.success) {
-      const checkLoginRes = await fetch("https://glados.cloud/api/user/points", {
-        method: "GET",
-        credentials: "include"
-      }).catch(() => null);
+      const verifyInfo = await checkTodayCheckinFromServer(today);
 
-      if (checkLoginRes) {
-        if (checkLoginRes.status === 401 || checkLoginRes.status === 403 || checkLoginRes.redirected) {
-          await handleNotLoggedIn(modeText, notifyEnabled, isManual);
-          return;
+      if (!verifyInfo.loggedIn && !verifyInfo.networkError) {
+        await handleNotLoggedIn(modeText, notifyEnabled, isManual);
+        return;
+      }
+
+      // 关键修复：如果服务器流水显示今天已经签到成功，则视作“实际已签到”，避免误报超时
+      if (verifyInfo.checkedInToday) {
+        const ptsText = verifyInfo.pointsEarned > 0 ? ` (本次获得: +${verifyInfo.pointsEarned} 点)` : "";
+        const recoveredMsg = `签到已完成（响应较慢，已通过服务器记录确认成功）${ptsText}`;
+        console.log(`[${modeText}] ${recoveredMsg}`);
+
+        await saveHistory(`[${isManual ? '手动' : '自动'}] ${recoveredMsg}`);
+        if (!isManual) {
+          await chrome.storage.local.set({ lastCheckInDate: today });
         }
-        const loginData = await checkLoginRes.json().catch(() => null);
-        if (!loginData || loginData.code !== 0) {
-          await handleNotLoggedIn(modeText, notifyEnabled, isManual);
-          return;
+        if (notifyEnabled !== false) {
+          chrome.notifications.create({
+            type: "basic",
+            iconUrl: "icon.png",
+            title: isManual ? "GLaDOS 手动测试结果" : "GLaDOS 自动签到结果",
+            message: recoveredMsg
+          });
         }
+        return;
       }
 
       const failMsg = (pageResult && pageResult.error) ? pageResult.error : "页面加载超时或未找到签到按钮，请稍后重试";
@@ -395,7 +464,7 @@ async function performFetch(today, notifyEnabled, isManual = false) {
       return;
     }
 
-    // 情况 3：成功拿到官网原生点击后的签到结果！
+    // 情况 3：成功拿到官网原生点击后的签到结果
     const result = pageResult.data;
     console.log(`[${modeText}] 成功捕获官网原生签到结果:`, result);
 
@@ -409,21 +478,20 @@ async function performFetch(today, notifyEnabled, isManual = false) {
       }
     }
 
-    // 保存到本地历史记录
     await saveHistory(`[${isManual ? '手动' : '自动'}] ` + statusMsg);
 
-    // 只有在“不是手动测试”的情况下，且没有报 cloudflare 错误时，才更新今日已签到标识
     if (!isManual && result) {
-      const msgLower = statusMsg.toLowerCase();
+      const msgLower = String(statusMsg).toLowerCase();
       if (
         !msgLower.includes("cloudflare") && (
-          result.code === 0 || 
-          msgLower.includes("checkin") || 
-          msgLower.includes("points") || 
-          msgLower.includes("repeat") || 
-          msgLower.includes("tomorrow") || 
+          result.code === 0 ||
+          msgLower.includes("checkin") ||
+          msgLower.includes("points") ||
+          msgLower.includes("repeat") ||
+          msgLower.includes("tomorrow") ||
           msgLower.includes("logged") ||
-          msgLower.includes("已签到")
+          msgLower.includes("已签到") ||
+          msgLower.includes("签到")
         )
       ) {
         await chrome.storage.local.set({ lastCheckInDate: today });
@@ -433,7 +501,6 @@ async function performFetch(today, notifyEnabled, isManual = false) {
       console.log("[状态更新] 本次为手动测试，不修改自动签到日期标识。");
     }
 
-    // 弹出系统桌面通知
     if (notifyEnabled !== false) {
       chrome.notifications.create({
         type: "basic",
@@ -469,7 +536,6 @@ async function handleNotLoggedIn(modeText, notifyEnabled, isManual) {
 // 本地日志保存与消息通信区域
 // ============================================================================
 
-// 保存本地历史记录的函数（最多保留最近 30 条）
 async function saveHistory(msg) {
   try {
     const data = await chrome.storage.local.get({ history: [] });
@@ -484,9 +550,7 @@ async function saveHistory(msg) {
   }
 }
 
-// 监听来自设置页面的消息
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  // 1. 收到“手动测试签到”指令
   if (request.action === "forceCheckIn") {
     console.log("收到设置页发来的【手动测试签到】指令");
     const today = getTodayString();
@@ -494,9 +558,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       performFetch(today, data.notifyEnabled, true);
     });
     sendResponse({ status: "processing" });
-  } 
-  // 2. 收到“更新了设置时间”指令，重新检查并安排闹钟
-  else if (request.action === "rescheduleAlarm") {
+  } else if (request.action === "rescheduleAlarm") {
     console.log("收到设置更改通知，正在重新检查签到计划...");
     chrome.alarms.clear("randomDelayAlarm", () => {
       tryCheckIn();
@@ -506,7 +568,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   return true;
 });
 
-// 监听插件图标左键点击事件：直接打开设置页
 chrome.action.onClicked.addListener(() => {
   chrome.runtime.openOptionsPage();
 });
