@@ -1,6 +1,6 @@
 # GLaDOS 自动签到助手 (GLaDOS Checkin Helper)
 
-![Version](https://img.shields.io/badge/version-1.5.1-blue.svg)
+![Version](https://img.shields.io/badge/version-1.5.3-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Chrome-orange.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 [![Chrome Web Store](https://img.shields.io/chrome-web-store/v/bebkcollfclnaamapnjcaggfkgdfkail.svg)](https://chromewebstore.google.com/detail/bebkcollfclnaamapnjcaggfkgdfkail)
@@ -20,6 +20,13 @@
 - **本地历史记录**：本地保存最近 30 条签到执行日志，手动或自动状态一目了然。
 - **通知提醒**：支持可选的系统级别桌面通知，即时反馈签到结果与获得点数。
 - **隐私安全**：纯本地运行，不收集任何用户账号数据。
+
+## 🆕 v1.5.3 更新日志
+
+- **修复按钮未就绪导致误判已签到与漏签的问题**：当后台打开官方签到页且签到按钮暂时处于禁用（`disabled`）加载状态时，不再直接误判为“今日已签到”，而是持续等待最多 15 秒直至按钮解锁可点击后再执行签到。
+- **强化服务器真实状态核对（杜绝假签到）**：新增签到前预检与签到后二次核对机制；仅当接口明确返回成功或服务器真实流水确认今日已签到时，才写入本地已签到标记，彻底解决“本地提示已签到但服务器日历漏签”的问题。
+- **新增失败快速重试机制**：自动签到如遇页面未就绪、网络波动或结果未生效，会自动安排 3~5 分钟后的快速重试（每日最多 5 次），配合原有的 30 分钟定时巡检形成双重防漏签保障。
+- **优化后台调度与运行稳定性**：新增防并发锁避免重复打开后台签到页；浏览器启动时自动校验并补建主巡检闹钟；优化接近整点末尾（55 分之后）的随机延迟计算逻辑。
 
 ## 🆕 v1.5.2 更新日志
 
